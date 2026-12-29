@@ -110,8 +110,40 @@ if ! [[ "$NUM_CHARGERS" =~ ^[0-9]+$ ]] || [ "$NUM_CHARGERS" -lt 1 ]; then
     exit 1
 fi
 
-if ! [[ "$START_PORT" =~ ^[0-9]+$ ]]; then
-    echo -e "${RED}Error: Starting port must be a number${NC}"
+# Resource prefix for Docker names and the output folder, derived from CHARGER_PREFIX.
+# Compose project names allow only lowercase letters, digits, "-" and "_".
+SLUG=$(printf '%s' "$CHARGER_PREFIX" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9_-]/-/g; s/^[_-]*//; s/[_-]*$//')
+if [ -z "$SLUG" ]; then
+    echo -e "${RED}Error: CHARGER_PREFIX must contain at least one letter or digit${NC}"
+    exit 1
+fi
+
+# One output folder per prefix, so groups don't overwrite each other
+MULTI_CHARGER_BASE="${MULTI_CHARGER_DIR:-./multi-charger-sim}"
+MULTI_CHARGER_DIR="${MULTI_CHARGER_BASE%/}-$SLUG"
+
+# Random UI ports. The default range is below Linux's ephemeral ports (32768+).
+PORT_MIN="${PORT_MIN:-20000}"
+PORT_MAX="${PORT_MAX:-29999}"
+if ! [[ "$PORT_MIN" =~ ^[0-9]+$ && "$PORT_MAX" =~ ^[0-9]+$ ]] \
+    || [ "$PORT_MIN" -lt 1024 ] || [ "$PORT_MAX" -gt 65535 ] || [ "$PORT_MIN" -gt "$PORT_MAX" ]; then
+    echo -e "${RED}Error: PORT_MIN/PORT_MAX must be a range within 1024-65535${NC}"
+    exit 1
+fi
+
+# Skip ports that are listening now, or assigned to another group (which may be stopped)
+USED_PORTS=" $({
+    ss -Hltn 2>/dev/null | awk '{print $4}' | sed 's/.*://'
+    sed -n 's/^ *- "\([0-9]*\):1880"$/\1/p' "${MULTI_CHARGER_BASE%/}"*/docker-compose.yml 2>/dev/null
+} | tr '\n' ' ') "
+UI_PORTS=()
+for port in $(shuf -i "${PORT_MIN}-${PORT_MAX}"); do
+    [[ "$USED_PORTS" == *" $port "* ]] && continue
+    UI_PORTS+=("$port")
+    [ "${#UI_PORTS[@]}" -eq "$NUM_CHARGERS" ] && break
+done
+if [ "${#UI_PORTS[@]}" -lt "$NUM_CHARGERS" ]; then
+    echo -e "${RED}Error: Not enough free ports in ${PORT_MIN}-${PORT_MAX}${NC}"
     exit 1
 fi
 
@@ -120,14 +152,14 @@ echo "  Image: $IMAGE_NAME"
 echo "  CSMS URL: $CSMS_URL"
 echo "  Number of chargers: $NUM_CHARGERS"
 echo "  Charger ID prefix: $CHARGER_PREFIX"
-echo "  UI ports: $START_PORT - $((START_PORT + NUM_CHARGERS - 1))"
+echo "  Docker resource prefix: $SLUG"
+echo "  UI ports (random): ${UI_PORTS[*]}"
 echo "  OCPP Version: $OCPP_VERSION"
 echo ""
 
 echo -e "${GREEN}Using config from $CONFIG_FILE${NC}\n"
 
 # Create directory structure
-MULTI_CHARGER_DIR="./multi-charger-sim"
 mkdir -p "$MULTI_CHARGER_DIR/configs"
 mkdir -p "$MULTI_CHARGER_DIR/nodered-data"
 mkdir -p "$MULTI_CHARGER_DIR/logs"
@@ -183,6 +215,8 @@ echo -e "\n${BLUE}Step 2: Creating Docker Compose configuration...${NC}"
 
 # Create docker-compose.yml
 cat > "$MULTI_CHARGER_DIR/docker-compose.yml" <<EOF
+name: $SLUG
+
 services:
 EOF
 
@@ -196,9 +230,11 @@ fi
 # Generate charger services and configs
 for i in $(seq 1 $NUM_CHARGERS); do
     CHARGER_ID="${CHARGER_PREFIX}$(printf "%03d" $i)"
-    SERVICE_NAME="charger_$i"
-    NODERED_SERVICE="nodered_$i"
-    UI_PORT=$((START_PORT + i - 1))
+    SERVICE_NAME="${SLUG}_charger_$i"
+    NODERED_SERVICE="${SLUG}_nodered_$i"
+    MQTT_SERVICE="${SLUG}_mqtt_$i"
+    NETWORK_NAME="${SLUG}_network_$i"
+    UI_PORT=${UI_PORTS[i-1]}
 
     echo -e "${YELLOW}Configuring $CHARGER_ID (UI port: $UI_PORT)...${NC}"
 
@@ -215,7 +251,7 @@ for i in $(seq 1 $NUM_CHARGERS); do
     if [ -f "$FLOW_SOURCE" ]; then
         cp "$FLOW_SOURCE" "$MULTI_CHARGER_DIR/nodered-data/charger-$i/flows.json"
         # Patch the mqtt-broker node's hostname to point to this charger's isolated MQTT broker
-        sed -i "s/\"broker\": \"localhost\"/\"broker\": \"mqtt_$i\"/g" "$MULTI_CHARGER_DIR/nodered-data/charger-$i/flows.json"
+        sed -i "s/\"broker\": \"localhost\"/\"broker\": \"$MQTT_SERVICE\"/g" "$MULTI_CHARGER_DIR/nodered-data/charger-$i/flows.json"
 
         # Ensure the "Car Simulation" dropdown has all three scenarios (AC, DC basic, DC ISO15118-2).
         # Idempotent: if a label is already present it is left in place; missing entries are inserted
@@ -272,11 +308,11 @@ PYEOF
 
     # Add MQTT broker for this charger (isolated, no host port binding)
     cat >> "$MULTI_CHARGER_DIR/docker-compose.yml" <<EOF
-  mqtt_$i:
+  $MQTT_SERVICE:
     image: ghcr.io/everest/everest-dev-environment/mosquitto:docker-images-v0.2.0
-    container_name: mqtt-charger-$i
+    container_name: ${SLUG}-mqtt-$i
     networks:
-      - charger-network-$i
+      - $NETWORK_NAME
 
 EOF
 
@@ -284,19 +320,19 @@ EOF
     cat >> "$MULTI_CHARGER_DIR/docker-compose.yml" <<EOF
   $NODERED_SERVICE:
     image: ghcr.io/everest/everest-dev-environment/nodered:docker-images-v0.2.0
-    container_name: nodered-charger-$i
+    container_name: ${SLUG}-nodered-$i
     ports:
       - "${UI_PORT}:1880"
     volumes:
       - ./nodered-data/charger-$i:/data
     environment:
       - NODE_RED_ENABLE_SAFE_MODE=false
-      - MQTT_BROKER=mqtt_$i
+      - MQTT_BROKER=$MQTT_SERVICE
       - MQTT_PORT=1883
     depends_on:
-      - mqtt_$i
+      - $MQTT_SERVICE
     networks:
-      - charger-network-$i
+      - $NETWORK_NAME
 
 EOF
 
@@ -311,9 +347,9 @@ EOF
         cat >> "$MULTI_CHARGER_DIR/docker-compose.yml" <<EOF
   $SERVICE_NAME:
     image: ${IMAGE_REF}
-    container_name: charger-$i
+    container_name: ${SLUG}-charger-$i
     depends_on:
-      - mqtt_$i
+      - $MQTT_SERVICE
       - $NODERED_SERVICE
     volumes:
       - ./configs/charger-$i.yaml:/opt/everest/config/config.yaml:ro
@@ -322,16 +358,16 @@ EOF
       - EVEREST_CHARGER_ID=$CHARGER_ID
       - EVEREST_CSMS_URL=$CSMS_URL
     networks:
-      - charger-network-$i
+      - $NETWORK_NAME
 
 EOF
     else
         cat >> "$MULTI_CHARGER_DIR/docker-compose.yml" <<EOF
   $SERVICE_NAME:
     image: ${IMAGE_REF}
-    container_name: charger-$i
+    container_name: ${SLUG}-charger-$i
     depends_on:
-      - mqtt_$i
+      - $MQTT_SERVICE
       - $NODERED_SERVICE
     volumes:
       - ./configs/charger-$i.yaml:/opt/everest/config/config.yaml:ro
@@ -339,9 +375,9 @@ $OCPP_VOLUME
       - ./logs:/opt/everest/logs
     environment:
       - CHARGER_ID=$CHARGER_ID
-    command: ["/opt/everest/bin/manager", "--conf", "/opt/everest/config/config.yaml"]
+    entrypoint: ["/opt/everest/bin/manager", "--conf", "/opt/everest/config/config.yaml"]
     networks:
-      - charger-network-$i
+      - $NETWORK_NAME
 
 EOF
     fi
@@ -388,7 +424,7 @@ open(p, 'w').writelines(out)
     cat >> "$MULTI_CHARGER_DIR/configs/charger-$i.yaml" <<SETTINGS_EOF
 
 settings:
-  mqtt_broker_host: mqtt_$i
+  mqtt_broker_host: $MQTT_SERVICE
   mqtt_broker_port: 1883
   telemetry_enabled: false
 SETTINGS_EOF
@@ -417,7 +453,8 @@ EOF
 # Add per-charger networks
 for i in $(seq 1 $NUM_CHARGERS); do
     cat >> "$MULTI_CHARGER_DIR/docker-compose.yml" <<EOF
-  charger-network-$i:
+  ${SLUG}_network_$i:
+    name: ${SLUG}_network_$i
     driver: bridge
 EOF
 done
@@ -426,7 +463,7 @@ echo -e "\n${BLUE}Step 3: Creating control scripts...${NC}"
 
 # Copy simple scripts from templates
 cp "$TEMPLATES_DIR/stop.sh"       "$MULTI_CHARGER_DIR/stop.sh"
-cp "$TEMPLATES_DIR/logs.sh"       "$MULTI_CHARGER_DIR/logs.sh"
+sed "s/__SLUG__/$SLUG/g" "$TEMPLATES_DIR/logs.sh" > "$MULTI_CHARGER_DIR/logs.sh"
 cp "$TEMPLATES_DIR/restart.sh"    "$MULTI_CHARGER_DIR/restart.sh"
 cp "$TEMPLATES_DIR/status.sh"     "$MULTI_CHARGER_DIR/status.sh"
 chmod +x "$MULTI_CHARGER_DIR/stop.sh" "$MULTI_CHARGER_DIR/logs.sh" \
@@ -438,7 +475,7 @@ cat > "$MULTI_CHARGER_DIR/open-uis.sh" <<'EOF'
 echo "Opening charger UIs in browser..."
 EOF
 for i in $(seq 1 $NUM_CHARGERS); do
-    UI_PORT=$((START_PORT + i - 1))
+    UI_PORT=${UI_PORTS[i-1]}
     echo "xdg-open http://localhost:$UI_PORT/ui 2>/dev/null || open http://localhost:$UI_PORT/ui 2>/dev/null &" >> "$MULTI_CHARGER_DIR/open-uis.sh"
 done
 echo "echo 'UIs opened in browser'" >> "$MULTI_CHARGER_DIR/open-uis.sh"
@@ -458,7 +495,7 @@ STARTEOF
 
 for i in $(seq 1 $NUM_CHARGERS); do
     CHARGER_ID="${CHARGER_PREFIX}$(printf "%03d" $i)"
-    UI_PORT=$((START_PORT + i - 1))
+    UI_PORT=${UI_PORTS[i-1]}
     echo "echo \"   $CHARGER_ID: http://localhost:$UI_PORT/ui\"" >> "$MULTI_CHARGER_DIR/start.sh"
 done
 
@@ -480,7 +517,8 @@ Runs **$NUM_CHARGERS chargers** simultaneously with Node-RED UIs.
 - **CSMS URL**: $CSMS_URL
 - **Charger IDs**: ${CHARGER_PREFIX}001 through ${CHARGER_PREFIX}$(printf "%03d" $NUM_CHARGERS)
 - **OCPP Version**: $OCPP_VERSION
-- **UI Ports**: $START_PORT - $((START_PORT + NUM_CHARGERS - 1))
+- **Docker resource prefix**: $SLUG
+- **UI Ports**: ${UI_PORTS[*]} (random, reassigned each time setup runs)
 - **Docker Image**: $IMAGE_NAME
 
 ## Quick Start
@@ -499,7 +537,7 @@ EOF
 
 for i in $(seq 1 $NUM_CHARGERS); do
     CHARGER_ID="${CHARGER_PREFIX}$(printf "%03d" $i)"
-    UI_PORT=$((START_PORT + i - 1))
+    UI_PORT=${UI_PORTS[i-1]}
     echo "- **$CHARGER_ID**: http://localhost:$UI_PORT/ui" >> "$MULTI_CHARGER_DIR/README.md"
 done
 
@@ -509,40 +547,37 @@ cat >> "$MULTI_CHARGER_DIR/README.md" <<'EOF'
 
 If you need to rebuild the EVerest image:
 
-\`\`\`bash
+```bash
 docker rmi everest-multi-sim
 cd ..
 ./setup-multi-chargers.sh
-\`\`\`
+```
 
 ## Troubleshooting
 
 ### Chargers not connecting to CSMS
 
 Check logs:
-\`\`\`bash
+```bash
 ./logs.sh 1
-\`\`\`
+```
 
-Update CSMS URL in \`configs/charger-N.yaml\` and restart:
-\`\`\`bash
+Update CSMS URL in `configs/charger-N.yaml` and restart:
+```bash
 ./restart.sh
-\`\`\`
+```
 
 ### Port conflicts
 
-\`\`\`bash
-sudo lsof -ti:1880 | xargs sudo kill -9
-./restart.sh
-\`\`\`
+Run the setup script again to pick new random ports, then `./start.sh`.
 
 ### Reset everything
 
-\`\`\`bash
+```bash
 ./stop.sh
 docker compose down -v
 ./start.sh
-\`\`\`
+```
 EOF
 
 echo -e "\n${GREEN}=== Setup Complete! ===${NC}\n"
@@ -555,7 +590,7 @@ echo ""
 echo -e "${YELLOW}Chargers and UIs:${NC}"
 for i in $(seq 1 $NUM_CHARGERS); do
     CHARGER_ID="${CHARGER_PREFIX}$(printf "%03d" $i)"
-    UI_PORT=$((START_PORT + i - 1))
+    UI_PORT=${UI_PORTS[i-1]}
     echo "  $CHARGER_ID - http://localhost:$UI_PORT/ui"
 done
 echo ""

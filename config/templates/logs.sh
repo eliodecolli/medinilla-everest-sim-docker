@@ -4,5 +4,5 @@ if [ -z "$1" ]; then
     docker compose logs -f
 else
     echo "Showing logs for charger $1..."
-    docker compose logs -f charger_$1
+    docker compose logs -f __SLUG___charger_$1
 fi
