@@ -38,17 +38,43 @@ fi
 TEMPLATES_DIR="${SCRIPT_DIR}/config/templates"
 USE_TEMPLATES=false
 
-if [ -d "$TEMPLATES_DIR" ] && [ -f "$TEMPLATES_DIR/config-sil-ocpp.yaml" ]; then
-    echo -e "${GREEN}Using config templates from $TEMPLATES_DIR${NC}"
+# Templates dir is required for control scripts (stop.sh, logs.sh, etc.)
+if [ ! -d "$TEMPLATES_DIR" ]; then
+    echo -e "${RED}Error: Templates directory not found at $TEMPLATES_DIR${NC}"
+    exit 1
+fi
+missing_scripts=()
+for f in stop.sh logs.sh restart.sh status.sh; do
+    [ -f "$TEMPLATES_DIR/$f" ] || missing_scripts+=("$f")
+done
+if [ ${#missing_scripts[@]} -gt 0 ]; then
+    echo -e "${RED}Error: Missing control scripts in $TEMPLATES_DIR: ${missing_scripts[*]}${NC}"
+    exit 1
+fi
+
+# EVerest configs: prefer templates if complete, else fall back to everest-core repo
+required_cfg=(config-sil-dc-flow.json)
+if [[ "$OCPP_VERSION" == "2.0.1" ]]; then
+    required_cfg+=(config-sil-ocpp201.yaml)
+else
+    required_cfg+=(config-sil-ocpp.yaml ocpp-config.json)
+fi
+missing_cfg=()
+for f in "${required_cfg[@]}"; do
+    [ -f "$TEMPLATES_DIR/$f" ] || missing_cfg+=("$f")
+done
+if [ ${#missing_cfg[@]} -eq 0 ]; then
+    echo -e "${GREEN}Using EVerest configs from templates: $TEMPLATES_DIR${NC}"
     USE_TEMPLATES=true
     CONFIG_SOURCE="$TEMPLATES_DIR"
 elif [ -d "$EVEREST_CORE_DIR" ]; then
-    echo -e "${GREEN}Using configs from EVerest repo: $EVEREST_CORE_DIR${NC}"
+    echo -e "${YELLOW}Templates incomplete (missing: ${missing_cfg[*]}), falling back to everest-core repo${NC}"
+    USE_TEMPLATES=false
     CONFIG_SOURCE="$EVEREST_CORE_DIR"
 else
-    echo -e "${RED}Error: No config source found!${NC}"
+    echo -e "${RED}Error: No usable EVerest config source!${NC}"
     echo -e "${YELLOW}Options:${NC}"
-    echo "  1. Templates are missing - they should be in: $TEMPLATES_DIR"
+    echo "  1. Provide complete templates in: $TEMPLATES_DIR"
     echo "  2. Set EVEREST_CORE_DIR to point to everest-core repository"
     exit 1
 fi
@@ -69,13 +95,55 @@ if [[ -z "$CSMS_URL" ]]; then
     exit 1
 fi
 
+# Build image reference, preserving any tag the user already supplied
+if [[ "$IMAGE_NAME" == *":"* ]]; then
+    IMAGE_REF="$IMAGE_NAME"
+else
+    IMAGE_REF="${IMAGE_NAME}:latest"
+fi
+
+# Default branch to build from when building locally
+EVEREST_BRANCH="${EVEREST_BRANCH:-main}"
+
 if ! [[ "$NUM_CHARGERS" =~ ^[0-9]+$ ]] || [ "$NUM_CHARGERS" -lt 1 ]; then
     echo -e "${RED}Error: Number of chargers must be a positive integer${NC}"
     exit 1
 fi
 
-if ! [[ "$START_PORT" =~ ^[0-9]+$ ]]; then
-    echo -e "${RED}Error: Starting port must be a number${NC}"
+# Resource prefix for Docker names and the output folder, derived from CHARGER_PREFIX.
+# Compose project names allow only lowercase letters, digits, "-" and "_".
+SLUG=$(printf '%s' "$CHARGER_PREFIX" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9_-]/-/g; s/^[_-]*//; s/[_-]*$//')
+if [ -z "$SLUG" ]; then
+    echo -e "${RED}Error: CHARGER_PREFIX must contain at least one letter or digit${NC}"
+    exit 1
+fi
+
+# One output folder per prefix, so groups don't overwrite each other
+MULTI_CHARGER_BASE="${MULTI_CHARGER_DIR:-./multi-charger-sim}"
+MULTI_CHARGER_DIR="${MULTI_CHARGER_BASE%/}-$SLUG"
+
+# Random UI ports. The default range is below Linux's ephemeral ports (32768+).
+PORT_MIN="${PORT_MIN:-20000}"
+PORT_MAX="${PORT_MAX:-29999}"
+if ! [[ "$PORT_MIN" =~ ^[0-9]+$ && "$PORT_MAX" =~ ^[0-9]+$ ]] \
+    || [ "$PORT_MIN" -lt 1024 ] || [ "$PORT_MAX" -gt 65535 ] || [ "$PORT_MIN" -gt "$PORT_MAX" ]; then
+    echo -e "${RED}Error: PORT_MIN/PORT_MAX must be a range within 1024-65535${NC}"
+    exit 1
+fi
+
+# Skip ports that are listening now, or assigned to another group (which may be stopped)
+USED_PORTS=" $({
+    ss -Hltn 2>/dev/null | awk '{print $4}' | sed 's/.*://'
+    sed -n 's/^ *- "\([0-9]*\):1880"$/\1/p' "${MULTI_CHARGER_BASE%/}"*/docker-compose.yml 2>/dev/null
+} | tr '\n' ' ') "
+UI_PORTS=()
+for port in $(shuf -i "${PORT_MIN}-${PORT_MAX}"); do
+    [[ "$USED_PORTS" == *" $port "* ]] && continue
+    UI_PORTS+=("$port")
+    [ "${#UI_PORTS[@]}" -eq "$NUM_CHARGERS" ] && break
+done
+if [ "${#UI_PORTS[@]}" -lt "$NUM_CHARGERS" ]; then
+    echo -e "${RED}Error: Not enough free ports in ${PORT_MIN}-${PORT_MAX}${NC}"
     exit 1
 fi
 
@@ -84,22 +152,20 @@ echo "  Image: $IMAGE_NAME"
 echo "  CSMS URL: $CSMS_URL"
 echo "  Number of chargers: $NUM_CHARGERS"
 echo "  Charger ID prefix: $CHARGER_PREFIX"
-echo "  UI ports: $START_PORT - $((START_PORT + NUM_CHARGERS - 1))"
+echo "  Docker resource prefix: $SLUG"
+echo "  UI ports (random): ${UI_PORTS[*]}"
 echo "  OCPP Version: $OCPP_VERSION"
 echo ""
 
 echo -e "${GREEN}Using config from $CONFIG_FILE${NC}\n"
 
 # Create directory structure
-MULTI_CHARGER_DIR="./multi-charger-sim"
 mkdir -p "$MULTI_CHARGER_DIR/configs"
 mkdir -p "$MULTI_CHARGER_DIR/nodered-data"
 mkdir -p "$MULTI_CHARGER_DIR/logs"
 mkdir -p "$MULTI_CHARGER_DIR/other-logs"
 
-echo -e "\n${BLUE}Step 1: Building EVerest Docker image...${NC}"
-echo "This may take 10-15 minutes on first build (cached after that)"
-echo ""
+echo -e "\n${BLUE}Step 1: Preparing EVerest Docker image...${NC}"
 
 # Determine config file based on OCPP version
 if [ "$USE_TEMPLATES" = true ]; then
@@ -111,8 +177,9 @@ fi
 if [[ "$OCPP_VERSION" == "2.0.1" ]]; then
     BASE_CONFIG="$CONFIG_BASE_DIR/config-sil-ocpp201.yaml"
     if [ ! -f "$BASE_CONFIG" ]; then
-        echo "2.0.1 Not Found: Reverting to 1.6"
-        BASE_CONFIG="$CONFIG_BASE_DIR/config-sil.yaml"
+        echo -e "${RED}Error: OCPP 2.0.1 selected but $BASE_CONFIG not found.${NC}"
+        echo -e "${YELLOW}Set OCPP_VERSION=1.6 in your config or provide the 2.0.1 config.${NC}"
+        exit 1
     fi
 else
     BASE_CONFIG="$CONFIG_BASE_DIR/config-sil.yaml"
@@ -123,14 +190,16 @@ if [[ "$IMAGE_NAME" == *"/"* ]]; then
     echo -e "${BLUE}Using registry image: $IMAGE_NAME${NC}"
     echo "Pulling image..."
     docker pull "$IMAGE_NAME" || echo -e "${YELLOW}Warning: Could not pull image, will use local if available${NC}"
-elif docker images | grep -q "$IMAGE_NAME"; then
-    echo -e "${YELLOW}Image $IMAGE_NAME already exists. Skipping build.${NC}"
-    echo "To rebuild, run: docker rmi $IMAGE_NAME"
+elif docker image inspect "$IMAGE_REF" >/dev/null 2>&1; then
+    echo -e "${YELLOW}Image $IMAGE_REF already exists. Skipping build.${NC}"
+    echo "To rebuild, run: docker rmi $IMAGE_REF"
 else
     # Build the base EVerest image
+    echo "Building image (this may take 10-15 minutes on first build, cached after that)..."
     ORIGINAL_DIR=$(pwd)
+    trap 'cd "$ORIGINAL_DIR" 2>/dev/null || true' EXIT
     cd "$DOCKER_BUILD_DIR"
-    ./build.sh --conf "$BASE_CONFIG" --name "$IMAGE_NAME" --branch main
+    ./build.sh --conf "$BASE_CONFIG" --name "$IMAGE_NAME" --branch "$EVEREST_BRANCH"
 
     # Load the built image
     TARBALL=$(ls -t ${IMAGE_NAME}*.tar.gz 2>/dev/null | head -1)
@@ -141,15 +210,13 @@ else
         echo -e "${RED}Error: Could not find built image tarball${NC}"
         exit 1
     fi
-
-    cd "$ORIGINAL_DIR"
 fi
 
 echo -e "\n${BLUE}Step 2: Creating Docker Compose configuration...${NC}"
 
 # Create docker-compose.yml
 cat > "$MULTI_CHARGER_DIR/docker-compose.yml" <<EOF
-version: '3.8'
+name: $SLUG
 
 services:
 EOF
@@ -164,9 +231,11 @@ fi
 # Generate charger services and configs
 for i in $(seq 1 $NUM_CHARGERS); do
     CHARGER_ID="${CHARGER_PREFIX}$(printf "%03d" $i)"
-    SERVICE_NAME="charger_$i"
-    NODERED_SERVICE="nodered_$i"
-    UI_PORT=$((START_PORT + i - 1))
+    SERVICE_NAME="${SLUG}_charger_$i"
+    NODERED_SERVICE="${SLUG}_nodered_$i"
+    MQTT_SERVICE="${SLUG}_mqtt_$i"
+    NETWORK_NAME="${SLUG}_network_$i"
+    UI_PORT=${UI_PORTS[i-1]}
 
     echo -e "${YELLOW}Configuring $CHARGER_ID (UI port: $UI_PORT)...${NC}"
 
@@ -183,7 +252,56 @@ for i in $(seq 1 $NUM_CHARGERS); do
     if [ -f "$FLOW_SOURCE" ]; then
         cp "$FLOW_SOURCE" "$MULTI_CHARGER_DIR/nodered-data/charger-$i/flows.json"
         # Patch the mqtt-broker node's hostname to point to this charger's isolated MQTT broker
-        sed -i "s/\"broker\": \"localhost\"/\"broker\": \"mqtt_$i\"/g" "$MULTI_CHARGER_DIR/nodered-data/charger-$i/flows.json"
+        sed -i "s/\"broker\": \"localhost\"/\"broker\": \"$MQTT_SERVICE\"/g" "$MULTI_CHARGER_DIR/nodered-data/charger-$i/flows.json"
+
+        # Ensure the "Car Simulation" dropdown has all three scenarios (AC, DC basic, DC ISO15118-2).
+        # Idempotent: if a label is already present it is left in place; missing entries are inserted
+        # before any existing entries so the default remains the first listed.
+        python3 - "$MULTI_CHARGER_DIR/nodered-data/charger-$i/flows.json" <<'PYEOF'
+import json, sys
+path = sys.argv[1]
+with open(path) as f:
+    flow = json.load(f)
+
+AC_OPT = {
+    "label": "AC IEC61851 (PWM)",
+    "value": "sleep 1;iec_wait_pwr_ready;sleep 1;draw_power_regulated 16,3;sleep 60;unplug#unplug#pause_charging#draw_power_regulated 16,3",
+    "type": "str",
+}
+DC_ISO_OPT = {
+    "label": "DC ISO15118-2",
+    "value": "sleep 1;iso_wait_slac_matched;iso_start_v2g_session DC 86400 0;iso_wait_pwr_ready;iso_dc_power_on;iso_wait_for_stop 36000#iso_stop_charging;iso_wait_v2g_session_stopped;unplug#iso_pause_charging;iso_wait_for_resume#iso_start_bcb_toggle 3;iso_wait_pwm_is_running;iso_start_v2g_session DC 86400 0;iso_wait_pwr_ready;iso_dc_power_on;sleep 36000;",
+    "type": "str",
+}
+
+CANONICAL = [AC_OPT, DC_ISO_OPT]
+LABEL_ORDER = {"AC IEC61851 (PWM)": 0, "DC ISO15118-2": 1}
+
+changed = False
+for node in flow:
+    if node.get("type") == "ui_dropdown" and node.get("label") == "Car Simulation":
+        existing = node.get("options", [])
+        existing_labels = {o.get("label") for o in existing}
+        merged = []
+        # Insert canonical entries in canonical order, only if missing.
+        for opt in CANONICAL:
+            if opt["label"] in existing_labels:
+                # keep the original definition (don't overwrite user edits)
+                merged.append(next(o for o in existing if o.get("label") == opt["label"]))
+            else:
+                merged.append(opt)
+                changed = True
+        # Append any non-canonical options (defensive: shouldn't be any, but safe).
+        for opt in existing:
+            if opt.get("label") not in LABEL_ORDER:
+                merged.append(opt)
+        node["options"] = merged
+        break
+
+if changed:
+    with open(path, "w") as f:
+        json.dump(flow, f, indent=4)
+PYEOF
     else
         echo -e "${YELLOW}Warning: DC flow not found at $FLOW_SOURCE${NC}"
         echo "[]" > "$MULTI_CHARGER_DIR/nodered-data/charger-$i/flows.json"
@@ -191,11 +309,11 @@ for i in $(seq 1 $NUM_CHARGERS); do
 
     # Add MQTT broker for this charger (isolated, no host port binding)
     cat >> "$MULTI_CHARGER_DIR/docker-compose.yml" <<EOF
-  mqtt_$i:
+  $MQTT_SERVICE:
     image: ghcr.io/everest/everest-dev-environment/mosquitto:docker-images-v0.2.0
-    container_name: mqtt-charger-$i
+    container_name: ${SLUG}-mqtt-$i
     networks:
-      - charger-network-$i
+      - $NETWORK_NAME
 
 EOF
 
@@ -203,55 +321,49 @@ EOF
     cat >> "$MULTI_CHARGER_DIR/docker-compose.yml" <<EOF
   $NODERED_SERVICE:
     image: ghcr.io/everest/everest-dev-environment/nodered:docker-images-v0.2.0
-    container_name: nodered-charger-$i
+    container_name: ${SLUG}-nodered-$i
     ports:
       - "${UI_PORT}:1880"
     volumes:
       - ./nodered-data/charger-$i:/data
     environment:
-      - TZ=Europe/Berlin
       - NODE_RED_ENABLE_SAFE_MODE=false
-      - MQTT_BROKER=mqtt_$i
+      - MQTT_BROKER=$MQTT_SERVICE
       - MQTT_PORT=1883
     depends_on:
-      - mqtt_$i
+      - $MQTT_SERVICE
     networks:
-      - charger-network-$i
+      - $NETWORK_NAME
 
 EOF
 
     # Add EVerest charger service
     if [[ "$OCPP_VERSION" == "2.0.1" ]]; then
-        OCPP_VOLUME=""
-    else
-        OCPP_VOLUME="      - ./configs/ocpp-$i.json:/opt/everest/config/ocpp-$i.json:ro"
-    fi
-
-    if [[ "$OCPP_VERSION" == "2.0.1" ]]; then
         cat >> "$MULTI_CHARGER_DIR/docker-compose.yml" <<EOF
   $SERVICE_NAME:
-    image: ${IMAGE_NAME}:latest
-    container_name: charger-$i
+    image: ${IMAGE_REF}
+    container_name: ${SLUG}-charger-$i
     depends_on:
-      - mqtt_$i
+      - $MQTT_SERVICE
       - $NODERED_SERVICE
     volumes:
       - ./configs/charger-$i.yaml:/opt/everest/config/config.yaml:ro
       - ./logs:/opt/everest/logs
+      - ./other-logs:/tmp/everest-logs
     environment:
       - EVEREST_CHARGER_ID=$CHARGER_ID
       - EVEREST_CSMS_URL=$CSMS_URL
     networks:
-      - charger-network-$i
+      - $NETWORK_NAME
 
 EOF
     else
         cat >> "$MULTI_CHARGER_DIR/docker-compose.yml" <<EOF
   $SERVICE_NAME:
-    image: ${IMAGE_NAME}:latest
-    container_name: charger-$i
+    image: ${IMAGE_REF}
+    container_name: ${SLUG}-charger-$i
     depends_on:
-      - mqtt_$i
+      - $MQTT_SERVICE
       - $NODERED_SERVICE
     volumes:
       - ./configs/charger-$i.yaml:/opt/everest/config/config.yaml:ro
@@ -261,9 +373,9 @@ EOF
     environment:
       - EVEREST_CHARGER_ID=$CHARGER_ID
       - EVEREST_CSMS_URL=$CSMS_URL
-    command: ["/opt/everest/bin/manager", "--conf", "/opt/everest/config/config.yaml"]
+    entrypoint: ["/opt/everest/bin/manager", "--conf", "/opt/everest/config/config.yaml"]
     networks:
-      - charger-network-$i
+      - $NETWORK_NAME
 
 EOF
     fi
@@ -287,11 +399,30 @@ EOF
     fi
 
 
-    # Add settings section with MQTT broker configuration
+    # Strip any existing top-level 'settings:' block to avoid duplicate YAML keys,
+    # then add our own with per-charger MQTT broker configuration
+    python3 -c "
+import sys
+p = sys.argv[1]
+lines = open(p).readlines()
+out = []
+skip = False
+for line in lines:
+    if line.startswith('settings:'):
+        skip = True
+        continue
+    if skip:
+        if line.startswith((' ', '\t')) or line.strip() == '':
+            continue
+        skip = False
+    out.append(line)
+open(p, 'w').writelines(out)
+" "$MULTI_CHARGER_DIR/configs/charger-$i.yaml"
+
     cat >> "$MULTI_CHARGER_DIR/configs/charger-$i.yaml" <<SETTINGS_EOF
 
 settings:
-  mqtt_broker_host: mqtt_$i
+  mqtt_broker_host: $MQTT_SERVICE
   mqtt_broker_port: 1883
   telemetry_enabled: false
 SETTINGS_EOF
@@ -320,7 +451,8 @@ EOF
 # Add per-charger networks
 for i in $(seq 1 $NUM_CHARGERS); do
     cat >> "$MULTI_CHARGER_DIR/docker-compose.yml" <<EOF
-  charger-network-$i:
+  ${SLUG}_network_$i:
+    name: ${SLUG}_network_$i
     enable_ipv6: true
     driver: bridge
 EOF
@@ -330,7 +462,7 @@ echo -e "\n${BLUE}Step 3: Creating control scripts...${NC}"
 
 # Copy simple scripts from templates
 cp "$TEMPLATES_DIR/stop.sh"       "$MULTI_CHARGER_DIR/stop.sh"
-cp "$TEMPLATES_DIR/logs.sh"       "$MULTI_CHARGER_DIR/logs.sh"
+sed "s/__SLUG__/$SLUG/g" "$TEMPLATES_DIR/logs.sh" > "$MULTI_CHARGER_DIR/logs.sh"
 cp "$TEMPLATES_DIR/restart.sh"    "$MULTI_CHARGER_DIR/restart.sh"
 cp "$TEMPLATES_DIR/status.sh"     "$MULTI_CHARGER_DIR/status.sh"
 chmod +x "$MULTI_CHARGER_DIR/stop.sh" "$MULTI_CHARGER_DIR/logs.sh" \
@@ -342,7 +474,7 @@ cat > "$MULTI_CHARGER_DIR/open-uis.sh" <<'EOF'
 echo "Opening charger UIs in browser..."
 EOF
 for i in $(seq 1 $NUM_CHARGERS); do
-    UI_PORT=$((START_PORT + i - 1))
+    UI_PORT=${UI_PORTS[i-1]}
     echo "xdg-open http://localhost:$UI_PORT/ui 2>/dev/null || open http://localhost:$UI_PORT/ui 2>/dev/null &" >> "$MULTI_CHARGER_DIR/open-uis.sh"
 done
 echo "echo 'UIs opened in browser'" >> "$MULTI_CHARGER_DIR/open-uis.sh"
@@ -362,7 +494,7 @@ STARTEOF
 
 for i in $(seq 1 $NUM_CHARGERS); do
     CHARGER_ID="${CHARGER_PREFIX}$(printf "%03d" $i)"
-    UI_PORT=$((START_PORT + i - 1))
+    UI_PORT=${UI_PORTS[i-1]}
     echo "echo \"   $CHARGER_ID: http://localhost:$UI_PORT/ui\"" >> "$MULTI_CHARGER_DIR/start.sh"
 done
 
@@ -384,7 +516,8 @@ Runs **$NUM_CHARGERS chargers** simultaneously with Node-RED UIs.
 - **CSMS URL**: $CSMS_URL
 - **Charger IDs**: ${CHARGER_PREFIX}001 through ${CHARGER_PREFIX}$(printf "%03d" $NUM_CHARGERS)
 - **OCPP Version**: $OCPP_VERSION
-- **UI Ports**: $START_PORT - $((START_PORT + NUM_CHARGERS - 1))
+- **Docker resource prefix**: $SLUG
+- **UI Ports**: ${UI_PORTS[*]} (random, reassigned each time setup runs)
 - **Docker Image**: $IMAGE_NAME
 
 ## Quick Start
@@ -403,7 +536,7 @@ EOF
 
 for i in $(seq 1 $NUM_CHARGERS); do
     CHARGER_ID="${CHARGER_PREFIX}$(printf "%03d" $i)"
-    UI_PORT=$((START_PORT + i - 1))
+    UI_PORT=${UI_PORTS[i-1]}
     echo "- **$CHARGER_ID**: http://localhost:$UI_PORT/ui" >> "$MULTI_CHARGER_DIR/README.md"
 done
 
@@ -413,40 +546,37 @@ cat >> "$MULTI_CHARGER_DIR/README.md" <<'EOF'
 
 If you need to rebuild the EVerest image:
 
-\`\`\`bash
+```bash
 docker rmi everest-multi-sim
 cd ..
 ./setup-multi-chargers.sh
-\`\`\`
+```
 
 ## Troubleshooting
 
 ### Chargers not connecting to CSMS
 
 Check logs:
-\`\`\`bash
+```bash
 ./logs.sh 1
-\`\`\`
+```
 
-Update CSMS URL in \`configs/charger-N.yaml\` and restart:
-\`\`\`bash
+Update CSMS URL in `configs/charger-N.yaml` and restart:
+```bash
 ./restart.sh
-\`\`\`
+```
 
 ### Port conflicts
 
-\`\`\`bash
-sudo lsof -ti:1880 | xargs sudo kill -9
-./restart.sh
-\`\`\`
+Run the setup script again to pick new random ports, then `./start.sh`.
 
 ### Reset everything
 
-\`\`\`bash
+```bash
 ./stop.sh
 docker compose down -v
 ./start.sh
-\`\`\`
+```
 EOF
 
 echo -e "\n${GREEN}=== Setup Complete! ===${NC}\n"
@@ -459,7 +589,7 @@ echo ""
 echo -e "${YELLOW}Chargers and UIs:${NC}"
 for i in $(seq 1 $NUM_CHARGERS); do
     CHARGER_ID="${CHARGER_PREFIX}$(printf "%03d" $i)"
-    UI_PORT=$((START_PORT + i - 1))
+    UI_PORT=${UI_PORTS[i-1]}
     echo "  $CHARGER_ID - http://localhost:$UI_PORT/ui"
 done
 echo ""
