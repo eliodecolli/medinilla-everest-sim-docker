@@ -163,6 +163,7 @@ echo -e "${GREEN}Using config from $CONFIG_FILE${NC}\n"
 mkdir -p "$MULTI_CHARGER_DIR/configs"
 mkdir -p "$MULTI_CHARGER_DIR/nodered-data"
 mkdir -p "$MULTI_CHARGER_DIR/logs"
+mkdir -p "$MULTI_CHARGER_DIR/other-logs"
 
 echo -e "\n${BLUE}Step 1: Preparing EVerest Docker image...${NC}"
 
@@ -338,12 +339,6 @@ EOF
 
     # Add EVerest charger service
     if [[ "$OCPP_VERSION" == "2.0.1" ]]; then
-        OCPP_VOLUME=""
-    else
-        OCPP_VOLUME="      - ./configs/ocpp-$i.json:/opt/everest/config/ocpp-$i.json:ro"
-    fi
-
-    if [[ "$OCPP_VERSION" == "2.0.1" ]]; then
         cat >> "$MULTI_CHARGER_DIR/docker-compose.yml" <<EOF
   $SERVICE_NAME:
     image: ${IMAGE_REF}
@@ -354,6 +349,7 @@ EOF
     volumes:
       - ./configs/charger-$i.yaml:/opt/everest/config/config.yaml:ro
       - ./logs:/opt/everest/logs
+      - ./other-logs:/tmp/everest-logs
     environment:
       - EVEREST_CHARGER_ID=$CHARGER_ID
       - EVEREST_CSMS_URL=$CSMS_URL
@@ -371,10 +367,12 @@ EOF
       - $NODERED_SERVICE
     volumes:
       - ./configs/charger-$i.yaml:/opt/everest/config/config.yaml:ro
-$OCPP_VOLUME
+      - ./configs/ocpp-$i.json:/opt/everest/config/ocpp-$i.json:ro
       - ./logs:/opt/everest/logs
+      - ./other-logs:/tmp/everest-logs
     environment:
-      - CHARGER_ID=$CHARGER_ID
+      - EVEREST_CHARGER_ID=$CHARGER_ID
+      - EVEREST_CSMS_URL=$CSMS_URL
     entrypoint: ["/opt/everest/bin/manager", "--conf", "/opt/everest/config/config.yaml"]
     networks:
       - $NETWORK_NAME
@@ -455,6 +453,7 @@ for i in $(seq 1 $NUM_CHARGERS); do
     cat >> "$MULTI_CHARGER_DIR/docker-compose.yml" <<EOF
   ${SLUG}_network_$i:
     name: ${SLUG}_network_$i
+    enable_ipv6: true
     driver: bridge
 EOF
 done
